@@ -1,0 +1,18 @@
+# Local SearxNG for laertes-search.
+#
+#   docker compose up -d
+#   export SEARXNG_URL=http://127.0.0.1:8088
+#
+# Port 8088 on purpose: 8080 is often taken by another local service.
+# The connector needs the JSON format, which searxng/settings.yml enables.
+services:
+  searxng:
+    image: docker.io/searxng/searxng:latest
+    container_name: laertes-searxng
+    ports:
+      - "127.0.0.1:8088:8080"
+    volumes:
+      - ./searxng:/etc/searxng:rw
+    environment:
+      - SEARXNG_BASE_URL=http://127.0.0.1:8088/
+    restart: unless-stopped

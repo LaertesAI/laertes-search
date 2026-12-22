@@ -1,0 +1,16 @@
+# Minimal SearxNG settings for laertes-search.
+# The connector calls /search?q=...&format=json, so json must be listed in formats.
+use_default_settings: true
+
+server:
+  # replace before exposing the instance beyond 127.0.0.1
+  secret_key: "change-me-before-use"
+  limiter: false
+  image_proxy: false
+  bind_address: "0.0.0.0"
+
+search:
+  safe_search: 0
+  formats:
+    - html
+    - json

@@ -1,0 +1,29 @@
+[package]
+name = "laertes-search"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.82"
+description = "MCP server that searches papers, code and reference sites without login or API key"
+license = "MIT"
+repository = "https://github.com/LaertesAI/laertes-search"
+readme = "README.md"
+keywords = ["mcp", "search", "arxiv", "research"]
+
+[lib]
+name = "laertes_search"
+path = "src/lib.rs"
+
+[[bin]]
+name = "laertes-search"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "charset"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
