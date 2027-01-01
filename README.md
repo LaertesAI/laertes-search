@@ -28,11 +28,15 @@
 
 ## Quick Start
 
-### 1. Install (requires Rust 1.82+)
+### 1. Install
+
+Download a prebuilt binary from [GitHub Releases](https://github.com/LaertesAI/laertes-search/releases), or build from source (requires Rust 1.82+):
 
 ```sh
 cargo install --git https://github.com/LaertesAI/laertes-search
 ```
+
+> **Agent Skill included:** Ready-to-use `SKILL.md` for Claude Code, Codex, Cursor, and other `agentskills.io`-compatible agents is included in [`skills/laertes-research/`](skills/laertes-research/SKILL.md).
 
 ### 2. Connect your MCP client
 
