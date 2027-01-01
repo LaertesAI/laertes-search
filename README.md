@@ -12,6 +12,7 @@
   <img src="https://img.shields.io/badge/MCP-stdio-192647.svg" alt="MCP over stdio">
   <a href="https://discord.gg/Z8H6BMJxjT"><img src="https://img.shields.io/badge/Discord-Laertes%20AI-5865F2.svg?logo=discord&logoColor=white" alt="Discord"></a>
   <a href="https://huggingface.co/LaertesAI"><img src="https://img.shields.io/badge/Hugging%20Face-LaertesAI-FFD21E.svg?logo=huggingface&logoColor=black" alt="Hugging Face"></a>
+  <a href="https://www.tensorblock.co/mcp/servers/github-laertesai-laertes-search-bd64c062"><img src="https://mcp-index.tensorblock.co/v1/servers/github-laertesai-laertes-search-bd64c062/badge.svg" alt="Indexed on TensorBlock MCP Index" /></a>
 </p>
 
 ---
