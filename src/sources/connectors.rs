@@ -69,12 +69,17 @@ pub fn pct_decode(s: &str) -> String {
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
     let mut i = 0usize;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            let hex = &s[i + 1..i + 3];
-            if let Ok(v) = u8::from_str_radix(hex, 16) {
-                out.push(v);
-                i += 3;
-                continue;
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && b[i + 1].is_ascii_hexdigit()
+            && b[i + 2].is_ascii_hexdigit()
+        {
+            if let Ok(hex) = std::str::from_utf8(&b[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
             }
         }
         out.push(b[i]);
@@ -358,13 +363,18 @@ async fn semantic(client: &reqwest::Client, req: &SearchRequest) -> Outcome {
 
 // ---------------------------------------------------------------- Wikipedia
 
-async fn wikipedia(client: &reqwest::Client, req: &SearchRequest) -> Outcome {
+pub fn wikipedia_url(req: &SearchRequest) -> (String, String) {
     let lang = req.lang_or("en");
     let url = format!(
         "https://{lang}.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch={}&gsrlimit={}&gsrnamespace=0&prop=extracts&exintro=1&explaintext=1&format=json&formatversion=2",
         encode_query(&req.query),
         req.max_results()
     );
+    (lang, url)
+}
+
+async fn wikipedia(client: &reqwest::Client, req: &SearchRequest) -> Outcome {
+    let (lang, url) = wikipedia_url(req);
     match fetch::get(client, &url, CAP).await {
         Ok(f) => {
             let mut outcome = Outcome {
@@ -615,19 +625,29 @@ async fn crates_io(client: &reqwest::Client, req: &SearchRequest) -> Outcome {
 
 // ---------------------------------------------------------------- PyPI
 
+fn is_valid_pypi_token(token: &str) -> bool {
+    !token.is_empty()
+        && !token.starts_with('.')
+        && !token.ends_with('.')
+        && !token.contains("..")
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 fn pypi_tokens(req: &SearchRequest) -> Vec<String> {
     let mut tokens: Vec<String> = req
         .keywords
         .iter()
-        .map(|k| k.trim().to_lowercase())
-        .filter(|k| k.chars().count() >= 3)
+        .map(|k| k.trim().to_ascii_lowercase())
+        .filter(|k| k.len() >= 3 && is_valid_pypi_token(k))
         .collect();
     if tokens.is_empty() {
         tokens = req
             .query
-            .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
-            .map(|w| w.to_lowercase())
-            .filter(|w| w.chars().count() >= 3)
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != '.')
+            .map(|w| w.to_ascii_lowercase())
+            .filter(|w| w.len() >= 3 && is_valid_pypi_token(w))
             .collect();
     }
     tokens.dedup();
@@ -635,9 +655,20 @@ fn pypi_tokens(req: &SearchRequest) -> Vec<String> {
     tokens
 }
 
+pub fn pypi_urls(req: &SearchRequest) -> Vec<String> {
+    pypi_tokens(req)
+        .into_iter()
+        .filter(|token| is_valid_pypi_token(token))
+        .map(|token| format!("https://pypi.org/pypi/{token}/json"))
+        .collect()
+}
+
 async fn pypi(client: &reqwest::Client, req: &SearchRequest) -> Outcome {
     let mut outcome = Outcome::default();
     for token in pypi_tokens(req) {
+        if !is_valid_pypi_token(&token) {
+            continue;
+        }
         let url = format!("https://pypi.org/pypi/{token}/json");
         match fetch::get(client, &url, CAP).await {
             Ok(f) => {
@@ -859,6 +890,12 @@ async fn rss(_: &reqwest::Client, req: &SearchRequest) -> Outcome {
         return Outcome::failed("rss needs the field urls".to_string());
     }
     for url in req.urls.iter().take(6) {
+        if let Err(e) = fetch::check_url(url) {
+            if outcome.note.is_none() {
+                outcome.note = Some(e);
+            }
+            continue;
+        }
         match fetch::get(client, url, CAP).await {
             Ok(f) => {
                 outcome.bytes_raw += f.bytes_raw;
@@ -1004,17 +1041,21 @@ pub fn parse_searxng(body: &str, limit: usize) -> Vec<Passage> {
     out
 }
 
+pub fn searxng_url(base: &str, req: &SearchRequest) -> String {
+    format!(
+        "{}/search?q={}&format=json&language={}",
+        base,
+        encode_query(&req.query),
+        encode_query(&req.lang_or("en"))
+    )
+}
+
 async fn searxng(client: &reqwest::Client, req: &SearchRequest) -> Outcome {
     let base = match searxng_base() {
         Some(b) => b,
         None => return Outcome::failed("SEARXNG_URL nicht gesetzt"),
     };
-    let url = format!(
-        "{}/search?q={}&format=json&language={}",
-        base,
-        encode_query(&req.query),
-        req.lang_or("en")
-    );
+    let url = searxng_url(&base, req);
     match fetch::get(client, &url, CAP).await {
         Ok(f) => {
             let passages = parse_searxng(&f.body, req.max_results());
@@ -1143,5 +1184,118 @@ mod tests {
         let req: SearchRequest =
             serde_json::from_str(r#"{"query":"a b c","keywords":["requests","httpx"]}"#).unwrap();
         assert_eq!(pypi_tokens(&req), vec!["requests", "httpx"]);
+    }
+
+    #[tokio::test]
+    async fn rss_blocks_private_and_metadata_urls_without_connecting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let local_url = format!("http://{addr}/feed.xml");
+        let accept_task = tokio::spawn(async move {
+            tokio::time::timeout(std::time::Duration::from_millis(250), listener.accept()).await
+        });
+
+        let req: SearchRequest = serde_json::from_value(serde_json::json!({
+            "query": "test",
+            "sources": ["rss"],
+            "urls": [
+                local_url,
+                "http://169.254.169.254/latest/meta-data/",
+                "http://[::1]/feed.xml",
+                "http://192.168.1.1/feed.xml",
+                "file:///etc/passwd"
+            ]
+        }))
+        .unwrap();
+
+        let client = fetch::client(std::time::Duration::from_secs(2));
+        let outcome = dispatch(SourceKind::Rss, &client, &req).await;
+        assert!(outcome.passages.is_empty());
+        assert!(
+            outcome
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("local network"),
+            "unexpected note: {:?}",
+            outcome.note
+        );
+        // Local listener must never receive a connection.
+        assert!(
+            accept_task.await.unwrap().is_err(),
+            "SSRF guard allowed a connection to 127.0.0.1"
+        );
+    }
+
+    #[test]
+    fn wikipedia_url_rejects_host_injection_in_lang() {
+        let req: SearchRequest = serde_json::from_value(serde_json::json!({
+            "query": "rust",
+            "lang": "en.attacker.invalid#"
+        }))
+        .unwrap();
+        let (lang, url) = wikipedia_url(&req);
+        assert_eq!(lang, "en");
+        assert!(url.starts_with("https://en.wikipedia.org/w/api.php?"));
+        assert!(!url.contains("attacker.invalid"));
+    }
+
+    #[test]
+    fn pypi_tokens_reject_path_and_query_injection() {
+        let req: SearchRequest = serde_json::from_value(serde_json::json!({
+            "query": "ok",
+            "keywords": [
+                "../../simple",
+                "requests?foo=bar",
+                "pkg#frag",
+                "pkg/sub",
+                "zope.interface",
+                "my_pkg-1"
+            ]
+        }))
+        .unwrap();
+        let urls = pypi_urls(&req);
+        assert_eq!(
+            urls,
+            vec![
+                "https://pypi.org/pypi/zope.interface/json",
+                "https://pypi.org/pypi/my_pkg-1/json",
+            ]
+        );
+    }
+
+    #[test]
+    fn searxng_url_validates_and_encodes_language() {
+        let req: SearchRequest = serde_json::from_value(serde_json::json!({
+            "query": "rust mcp",
+            "lang": "en&engines=evil"
+        }))
+        .unwrap();
+        let url = searxng_url("http://127.0.0.1:8088", &req);
+        assert_eq!(
+            url,
+            "http://127.0.0.1:8088/search?q=rust%20mcp&format=json&language=en"
+        );
+
+        let valid: SearchRequest = serde_json::from_value(serde_json::json!({
+            "query": "rust",
+            "lang": "de-de"
+        }))
+        .unwrap();
+        assert_eq!(
+            searxng_url("http://127.0.0.1:8088", &valid),
+            "http://127.0.0.1:8088/search?q=rust&format=json&language=de-de"
+        );
+    }
+
+    #[test]
+    fn pct_decode_handles_multibyte_utf8_after_percent_without_panicking() {
+        assert_eq!(pct_decode("%ä"), "%ä");
+        assert_eq!(pct_decode("%€"), "%€");
+        assert_eq!(pct_decode("%aä"), "%aä");
+        assert_eq!(pct_decode("%中"), "%中");
+        assert_eq!(pct_decode("%20%ä%2F"), " %ä/");
+        assert_eq!(pct_decode("%"), "%");
+        assert_eq!(pct_decode("%a"), "%a");
     }
 }

@@ -88,10 +88,12 @@ impl SearchRequest {
 
     pub fn lang_or(&self, fallback: &str) -> String {
         let l = self.lang.trim();
-        if l.is_empty() {
+        if is_valid_lang(l) {
+            l.to_string()
+        } else if is_valid_lang(fallback) {
             fallback.to_string()
         } else {
-            l.to_string()
+            "en".to_string()
         }
     }
 
@@ -174,6 +176,23 @@ impl SearchResult {
     }
 }
 
+/// Validate language codes strictly against ASCII `^[a-z]{2,12}(-[a-z]{2,12})?$`.
+pub fn is_valid_lang(s: &str) -> bool {
+    let mut parts = s.split('-');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let valid_seg =
+        |seg: &str| (2..=12).contains(&seg.len()) && seg.bytes().all(|b| b.is_ascii_lowercase());
+    if !valid_seg(first) {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(second) => valid_seg(second) && parts.next().is_none(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,5 +234,36 @@ mod tests {
         let r = SearchResult::default();
         assert_eq!(r.ratio_percent(), 0.0);
         assert!(r.summary_line().contains("bytes_raw=0"));
+    }
+
+    #[test]
+    fn lang_validation_accepts_ascii_codes_and_rejects_injection() {
+        for good in ["en", "de", "simple", "pt-br", "zh-classical"] {
+            let req: SearchRequest =
+                serde_json::from_str(&format!(r#"{{"query":"x","lang":"{good}"}}"#)).unwrap();
+            assert_eq!(req.lang_or("en"), good);
+        }
+        for bad in [
+            "",
+            "a",
+            "abcdefghijklm",
+            "en-us-extra",
+            "en.evil.com#",
+            "127.0.0.1#",
+            "en/../../x",
+            "en?a=1",
+            "EN",
+            "de_DE",
+            "-en",
+            "en-",
+            "de@127.0.0.1",
+        ] {
+            let req: SearchRequest = serde_json::from_value(serde_json::json!({
+                "query": "x",
+                "lang": bad,
+            }))
+            .unwrap();
+            assert_eq!(req.lang_or("en"), "en", "bad lang accepted: {bad}");
+        }
     }
 }

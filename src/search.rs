@@ -85,34 +85,7 @@ pub async fn run(req: SearchRequest) -> (SearchResult, String) {
 
     let needles = req.needles();
     let mut dedup = Deduper::new();
-    let mut hits: Vec<Hit> = Vec::new();
-    let mut lines_removed = 0usize;
-
-    for (kind, p) in raw {
-        let (text, removed) = if req.sanitize {
-            sanitize::sanitize(&p.text)
-        } else {
-            (p.text.clone(), FilterReport::default())
-        };
-        lines_removed += removed.blocked;
-        let snippet = extract::select(&text, &needles, req.context(), SNIPPET_CHARS);
-        if snippet.trim().is_empty() {
-            continue;
-        }
-        if req.dedup && dedup.is_duplicate(&snippet) {
-            continue;
-        }
-        let score = score(&p.title, &snippet, kind, &needles);
-        hits.push(Hit {
-            title: p.title,
-            url: p.url,
-            source: kind.name().to_string(),
-            snippet,
-            score,
-            untrusted: removed.any(),
-            published: p.published,
-        });
-    }
+    let (mut hits, mut lines_removed) = collect_hits(raw, &req, &needles, &mut dedup);
 
     let mut fallback_used = false;
     if hits.is_empty() && req.web_fallback {
@@ -149,6 +122,9 @@ pub async fn run(req: SearchRequest) -> (SearchResult, String) {
                 let (text, removed) = if req.sanitize { sanitize::sanitize(&p.text) } else { (p.text.clone(), FilterReport::default()) };
                 lines_removed += removed.blocked;
                 let snippet = extract::select(&text, &needles, req.context(), SNIPPET_CHARS);
+                if p.title.trim().is_empty() && snippet.trim().is_empty() {
+                    continue;
+                }
                 hits.push(Hit {
                     score: score(&p.title, &snippet, kind, &needles),
                     title: p.title,
@@ -186,6 +162,52 @@ pub async fn run(req: SearchRequest) -> (SearchResult, String) {
     let markdown = compress::render(&result, req.budget());
     result.bytes_out = markdown.len();
     (result, markdown)
+}
+
+/// Sanitize, extract snippets, deduplicate, and score raw connector passages.
+/// Title-only hits (such as DuckDuckGo or link-only Hacker News items) are preserved;
+/// passages are skipped only when both title and snippet are blank.
+pub fn collect_hits(
+    raw: Vec<(SourceKind, Passage)>,
+    req: &SearchRequest,
+    needles: &[String],
+    dedup: &mut Deduper,
+) -> (Vec<Hit>, usize) {
+    let mut hits: Vec<Hit> = Vec::new();
+    let mut lines_removed = 0usize;
+
+    for (kind, p) in raw {
+        let (text, removed) = if req.sanitize {
+            sanitize::sanitize(&p.text)
+        } else {
+            (p.text.clone(), FilterReport::default())
+        };
+        lines_removed += removed.blocked;
+        let snippet = extract::select(&text, needles, req.context(), SNIPPET_CHARS);
+        if p.title.trim().is_empty() && snippet.trim().is_empty() {
+            continue;
+        }
+        let dedup_key = if snippet.trim().is_empty() {
+            p.title.as_str()
+        } else {
+            snippet.as_str()
+        };
+        if req.dedup && dedup.is_duplicate(dedup_key) {
+            continue;
+        }
+        let score = score(&p.title, &snippet, kind, needles);
+        hits.push(Hit {
+            title: p.title,
+            url: p.url,
+            source: kind.name().to_string(),
+            snippet,
+            score,
+            untrusted: removed.any(),
+            published: p.published,
+        });
+    }
+
+    (hits, lines_removed)
 }
 
 /// Simple, explainable ranking: needle hits in title count double, source prior
@@ -238,5 +260,46 @@ mod tests {
     #[test]
     fn empty_needles_give_only_the_prior() {
         assert!((score("x", "", SourceKind::Mdn, &[]) - 0.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn keeps_title_only_ddg_and_hn_hits_and_drops_truly_empty() {
+        let req: SearchRequest =
+            serde_json::from_str(r#"{"query":"rust mcp","dedup":true}"#).unwrap();
+        let needles = req.needles();
+        let raw = vec![
+            (
+                SourceKind::DuckDuckGo,
+                Passage {
+                    title: "Rust MCP Guide".to_string(),
+                    url: "https://example.org/ddg".to_string(),
+                    text: String::new(),
+                    published: None,
+                },
+            ),
+            (
+                SourceKind::HackerNews,
+                Passage {
+                    title: "Show HN: Local Rust MCP Server".to_string(),
+                    url: "https://news.ycombinator.com/item?id=42".to_string(),
+                    text: "   ".to_string(),
+                    published: None,
+                },
+            ),
+            (
+                SourceKind::HackerNews,
+                Passage {
+                    title: "   ".to_string(),
+                    url: "https://news.ycombinator.com/item?id=99".to_string(),
+                    text: "   ".to_string(),
+                    published: None,
+                },
+            ),
+        ];
+        let mut dedup = Deduper::new();
+        let (hits, _) = collect_hits(raw, &req, &needles, &mut dedup);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].title, "Rust MCP Guide");
+        assert_eq!(hits[1].title, "Show HN: Local Rust MCP Server");
     }
 }

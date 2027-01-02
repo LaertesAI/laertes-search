@@ -66,6 +66,30 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     format!("{cut} …")
 }
 
+/// Cut to at most `max_bytes` UTF-8 bytes at a valid char boundary.
+pub fn truncate_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    const SUFFIX: &str = " …"; // 4 bytes
+    if max_bytes < SUFFIX.len() {
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        return s[..end].to_string();
+    }
+    let mut end = max_bytes - SUFFIX.len();
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = s[..end].trim_end();
+    if cut.is_empty() {
+        return "…".to_string();
+    }
+    format!("{cut}{SUFFIX}")
+}
+
 /// How many needles occur in the text (case insensitive).
 pub fn needle_hits(text: &str, needles: &[String]) -> usize {
     let low = text.to_lowercase();
@@ -121,5 +145,15 @@ mod tests {
     fn empty_text_is_empty() {
         assert_eq!(select("", &needles(&["x"]), 1, 100), "");
         assert_eq!(needle_hits("", &needles(&["x"])), 0);
+    }
+
+    #[test]
+    fn truncates_at_byte_budget_on_char_boundary() {
+        let utf8 = "äöüß€".repeat(30);
+        for cap in [0, 1, 2, 3, 4, 5, 10, 25, 100] {
+            let out = truncate_bytes(&utf8, cap);
+            assert!(out.len() <= cap, "cap={cap} len={}", out.len());
+        }
+        assert_eq!(truncate_bytes("short", 10), "short");
     }
 }

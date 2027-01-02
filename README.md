@@ -30,10 +30,18 @@
 
 ### 1. Install
 
-Download a prebuilt binary from [GitHub Releases](https://github.com/LaertesAI/laertes-search/releases), or build from source (requires Rust 1.82+):
+Build and install from source (requires Rust 1.82+):
 
 ```sh
 cargo install --git https://github.com/LaertesAI/laertes-search
+```
+
+Or clone and build a release binary locally:
+
+```sh
+git clone https://github.com/LaertesAI/laertes-search
+cd laertes-search
+cargo build --release
 ```
 
 > **Agent Skill included:** Ready-to-use `SKILL.md` for Claude Code, Codex, Cursor, and other `agentskills.io`-compatible agents is included in [`skills/laertes-research/`](skills/laertes-research/SKILL.md).

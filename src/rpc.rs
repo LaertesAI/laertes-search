@@ -1,33 +1,179 @@
 //! Minimal MCP stdio server: newline-delimited JSON-RPC 2.0, no framework.
 
-use crate::extract::truncate_chars;
+use crate::extract::truncate_bytes;
 use crate::fetch;
 use crate::html;
 use crate::model::SearchRequest;
 use crate::sanitize;
 use serde_json::{json, Value};
+use std::io::{BufRead, Write};
 use std::time::Duration;
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
+pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
-/// Handle one input line. `None` means "no answer", as for every notification.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LineRead {
+    Eof,
+    Line,
+    TooLong,
+}
+
+/// Read one `\n`-terminated line into `buf`, capping stored bytes at `max_bytes`.
+/// Overlong lines are drained to the next newline (or EOF) without unbounded allocation.
+pub fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<LineRead> {
+    buf.clear();
+    let mut read_any = false;
+    let mut too_long = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if !read_any {
+                return Ok(LineRead::Eof);
+            }
+            return Ok(if too_long {
+                LineRead::TooLong
+            } else {
+                LineRead::Line
+            });
+        }
+        read_any = true;
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if !too_long {
+                if buf.len() + take <= max_bytes {
+                    buf.extend_from_slice(&available[..take]);
+                } else {
+                    too_long = true;
+                    buf.clear();
+                }
+            }
+            reader.consume(take);
+            return Ok(if too_long {
+                LineRead::TooLong
+            } else {
+                LineRead::Line
+            });
+        } else {
+            let len = available.len();
+            if !too_long {
+                if buf.len() + len <= max_bytes {
+                    buf.extend_from_slice(available);
+                } else {
+                    too_long = true;
+                    buf.clear();
+                }
+            }
+            reader.consume(len);
+        }
+    }
+}
+
+/// Serve newline-delimited JSON-RPC from `input` to `output` with bounded line reads.
+pub async fn serve<R: BufRead, W: Write>(
+    mut input: R,
+    mut output: W,
+    max_line_bytes: usize,
+) -> std::io::Result<()> {
+    let mut buf = Vec::new();
+    loop {
+        match read_line_bounded(&mut input, &mut buf, max_line_bytes)? {
+            LineRead::Eof => break,
+            LineRead::TooLong => {
+                let response = error(
+                    Value::Null,
+                    -32600,
+                    &format!("invalid request: line exceeds {max_line_bytes} bytes"),
+                );
+                if writeln!(output, "{response}").is_err() {
+                    break;
+                }
+                let _ = output.flush();
+                continue;
+            }
+            LineRead::Line => {
+                let line = match std::str::from_utf8(&buf) {
+                    Ok(s) => s.trim(),
+                    Err(e) => {
+                        let response = error(
+                            Value::Null,
+                            -32700,
+                            &format!("parse error: invalid utf-8: {e}"),
+                        );
+                        if writeln!(output, "{response}").is_err() {
+                            break;
+                        }
+                        let _ = output.flush();
+                        continue;
+                    }
+                };
+                if line.is_empty() {
+                    continue;
+                }
+                if let Some(response) = handle(line).await {
+                    if writeln!(output, "{response}").is_err() {
+                        break;
+                    }
+                    let _ = output.flush();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Handle one input line. `None` means "no answer", as for every notification or client response.
 pub async fn handle(line: &str) -> Option<String> {
     let value: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => return Some(error(Value::Null, -32700, &format!("parse error: {e}"))),
     };
-    let method = value
-        .get("method")
-        .and_then(|m| m.as_str())
-        .unwrap_or("")
-        .to_string();
-    let id = match value.get("id") {
-        Some(id) if !id.is_null() => id.clone(),
-        _ => return None,
+    let Some(obj) = value.as_object() else {
+        return Some(error(
+            Value::Null,
+            -32600,
+            "invalid request: expected JSON object",
+        ));
     };
-    let params = value.get("params").cloned().unwrap_or(Value::Null);
+    // Ignore incoming JSON-RPC responses from the client (result/error without method).
+    if !obj.contains_key("method") && (obj.contains_key("result") || obj.contains_key("error")) {
+        return None;
+    }
+    let id = match obj.get("id") {
+        Some(Value::Null) => {
+            return Some(error(
+                Value::Null,
+                -32600,
+                "invalid request: id must not be null",
+            ));
+        }
+        Some(id) if id.is_string() || id.is_number() => Some(id.clone()),
+        Some(_) => {
+            return Some(error(
+                Value::Null,
+                -32600,
+                "invalid request: id must be a string or number",
+            ));
+        }
+        None => None,
+    };
+    let Some(method) = obj.get("method").and_then(|m| m.as_str()) else {
+        return Some(error(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "invalid request: missing string method",
+        ));
+    };
+    let Some(id) = id else {
+        return None;
+    };
+    let params = obj.get("params").cloned().unwrap_or(Value::Null);
 
-    match method.as_str() {
+    match method {
         "initialize" => Some(ok(
             id,
             json!({
@@ -114,19 +260,62 @@ async fn fetch_url(args: Value) -> Value {
     } else {
         (text, sanitize::FilterReport::default())
     };
-    let body = truncate_chars(&text, budget);
-    let markdown = format!(
-        "# {url}\n{} bytes read{}, {} returned{}\n\n{}",
+    let markdown = format_fetch_markdown(
+        url,
         fetched.bytes_raw,
-        if fetched.truncated { " (the page is longer)" } else { "" },
-        body.len(),
-        if removed.any() { format!(". UNTRUSTED: {} lines that addressed a model were removed", removed.blocked) } else { String::new() },
-        body
+        fetched.truncated,
+        removed.blocked,
+        &text,
+        budget,
     );
     json!({
         "content": [{"type": "text", "text": markdown}],
         "isError": false,
     })
+}
+
+fn format_fetch_markdown(
+    url: &str,
+    bytes_raw: usize,
+    truncated: bool,
+    removed_blocked: usize,
+    text: &str,
+    budget: usize,
+) -> String {
+    let trunc_note = if truncated {
+        " (the page is longer)"
+    } else {
+        ""
+    };
+    let untrusted_note = if removed_blocked > 0 {
+        format!(". UNTRUSTED: {removed_blocked} lines that addressed a model were removed")
+    } else {
+        String::new()
+    };
+    let make_header = |returned: usize| {
+        format!(
+            "# {url}\n{bytes_raw} bytes read{trunc_note}, {returned} returned{untrusted_note}\n\n"
+        )
+    };
+    let mut header = make_header(0);
+    if header.len() >= budget {
+        return truncate_bytes(&header, budget);
+    }
+    let mut body = String::new();
+    let mut allowed = budget - header.len();
+    for _ in 0..4 {
+        body = truncate_bytes(text, allowed);
+        header = make_header(body.len());
+        if header.len() + body.len() <= budget {
+            break;
+        }
+        allowed = budget.saturating_sub(header.len());
+    }
+    let mut out = format!("{header}{body}");
+    if out.len() > budget {
+        out = truncate_bytes(&out, budget);
+    }
+    out
 }
 
 fn tool_error(message: String) -> Value {
@@ -220,5 +409,84 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("absolute http(s)"));
+    }
+
+    #[tokio::test]
+    async fn non_object_json_returns_invalid_request() {
+        for raw in ["[]", "123", "\"hello\"", "true", "null"] {
+            let out = handle(raw).await.unwrap();
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["error"]["code"], -32600, "raw={raw}");
+            assert!(v["id"].is_null());
+        }
+    }
+
+    #[tokio::test]
+    async fn null_id_returns_invalid_request() {
+        let out = handle(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["error"]["code"], -32600);
+        assert!(v["id"].is_null());
+    }
+
+    #[tokio::test]
+    async fn incoming_client_responses_are_ignored() {
+        assert!(handle(r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#)
+            .await
+            .is_none());
+        assert!(
+            handle(r#"{"jsonrpc":"2.0","id":2,"error":{"code":-1,"message":"boom"}}"#)
+                .await
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn fetch_markdown_respects_hard_byte_budget_with_utf8_and_header() {
+        let body = "äöüß€中".repeat(400);
+        for budget in [500, 1_000, 4_000] {
+            let md = format_fetch_markdown(
+                "https://example.org/docs/guide",
+                body.len(),
+                true,
+                3,
+                &body,
+                budget,
+            );
+            assert!(md.len() <= budget, "budget={budget} len={}", md.len());
+        }
+        let huge_url = format!("https://example.org/{}", "x".repeat(800));
+        let md = format_fetch_markdown(&huge_url, 100, false, 0, "hello", 500);
+        assert!(md.len() <= 500, "len={}", md.len());
+    }
+
+    #[tokio::test]
+    async fn serve_handles_invalid_utf8_and_overlong_lines_without_crashing() {
+        let mut input: Vec<u8> = Vec::new();
+        // 1. Invalid UTF-8 line -> -32700
+        input.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        // 2. Overlong line (> 128 bytes limit) -> -32600
+        input.extend_from_slice(&vec![b'a'; 200]);
+        input.push(b'\n');
+        // 3. Valid ping request -> succeeds after earlier errors
+        input.extend_from_slice(br#"{"jsonrpc":"2.0","id":99,"method":"ping"}"#);
+        input.push(b'\n');
+
+        let mut out = Vec::new();
+        serve(std::io::Cursor::new(input), &mut out, 128)
+            .await
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3, "lines={lines:?}");
+        assert_eq!(lines[0]["error"]["code"], -32700);
+        assert_eq!(lines[1]["error"]["code"], -32600);
+        assert_eq!(lines[2]["id"], 99);
+        assert_eq!(lines[2]["result"], json!({}));
     }
 }
